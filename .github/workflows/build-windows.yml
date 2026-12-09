@@ -51,6 +51,19 @@ jobs:
         shell: pwsh
         run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" ".\installer.iss"'
 
+      - name: Verify installer version and publisher
+        shell: pwsh
+        run: |
+          $version = .\.train_venv\Scripts\python.exe -c "from core import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to read the application version." }
+          $info = (Get-Item -LiteralPath 'dist_installer\AI媒体标签工具安装程序.exe').VersionInfo
+          $pattern = '^' + [regex]::Escape($version.Trim()) + '(?:\.0)?$'
+          if ($info.ProductVersion.Trim() -notmatch $pattern -or $info.FileVersion.Trim() -notmatch $pattern) {
+            throw "Installer version resources do not match $version."
+          }
+          if ($info.CompanyName.Trim() -ne 'luoxu-ai') { throw "Unexpected installer publisher." }
+          Write-Host "Installer version $version and publisher luoxu-ai verified."
+
       - name: Create SHA-256 checksum
         shell: pwsh
         run: |
