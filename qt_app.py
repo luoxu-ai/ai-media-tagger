@@ -61,8 +61,7 @@ FILE_STATUS_TEXT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 FILE_STATUS_KIND_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 FILE_MEDIA_KIND_ROLE = int(Qt.ItemDataRole.UserRole) + 3
 WINDOWS_APP_USER_MODEL_ID = "CBT.AIMediaTagTool"
-DEVELOPER_NAME = "Xu Luo"
-COMPANY_NAME = "深圳市艾润特贸易有限公司"
+DEVELOPER_NAME = "luoxu-ai"
 GITHUB_PROJECT_URL = "https://github.com/luoxu-ai/ai-media-tagger"
 SETTINGS_ORGANIZATION = "CBT"
 SETTINGS_APPLICATION = "AIMediaTagTool"
@@ -1291,9 +1290,6 @@ class AboutDialog(QDialog):
         developer = QLabel(f"开发者：{DEVELOPER_NAME}")
         developer.setObjectName("sectionLabel")
         layout.addWidget(developer)
-        company = QLabel(f"公司：{COMPANY_NAME}")
-        company.setObjectName("sectionLabel")
-        layout.addWidget(company)
         layout.addWidget(QLabel(f"模型版本：{MODEL_VERSION}"))
         layout.addWidget(QLabel(f"模型发布日期：{MODEL_RELEASE_DATE}"))
         runtime = QLabel(f"运行方式：{MODEL_RUNTIME}")
@@ -2639,6 +2635,7 @@ class MainWindow(QMainWindow):
             "支持格式：JPG、JPEG、PNG、MP4",
             "其他格式：自动忽略，不显示、不复制、不处理",
             "原图处理：副本写入并复核成功后将原图移至回收站，仅保留 _AI 文件",
+            "图片格式修正：JPEG/PNG 内容与后缀不一致时，副本使用实际格式的后缀，不转码，保留原图",
             "安全策略：复制、写入、复核或回收站操作任一步骤失败时保留原图",
             "覆盖策略：不覆盖任何已有文件；同名时自动添加编号",
             "验证方式：每个副本写入后重新读取 XMP dc:Subject 进行复核",
@@ -2916,7 +2913,7 @@ class MainWindow(QMainWindow):
             "导出目录：各原文件所在目录",
             f"处理结论：{conclusion}",
             "",
-            "说明：成功项目已在标签复核后将原图移至回收站；失败项目保留原图。",
+            "说明：图片后缀修正及失败项目保留原图，实际原图状态见处理明细。",
             "=" * 72,
         ])
         self._persist_log()
@@ -3261,7 +3258,7 @@ class MainWindow(QMainWindow):
                         f"总文件数：{total}", f"识别通过并导出：{exported_count}",
                         f"未检测到人物、未导出：{skipped_count}", f"处理失败：{failed_count}",
                         "导出目录：各原文件所在目录",
-                        "说明：识别通过且标签复核成功的项目已将原图移至回收站。",
+                        "说明：图片后缀修正时保留原图，实际原图状态见处理明细。",
                         "说明：MP4 不进行画面识别，按规则直接添加标签。",
                         "说明：未通过项目建议人工检查单独手脚等人体局部。", "=" * 72,
                     ])

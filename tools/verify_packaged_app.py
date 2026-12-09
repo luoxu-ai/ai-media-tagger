@@ -25,11 +25,19 @@ def verify(exe: Path, workdir: Path) -> None:
         shutil.copytree(exe.parent, application)
         test_exe = application / "app.exe"
         shutil.copy2(application / exe.name, test_exe)
-        source = root / "blank.jpg"
-        Image.new("RGB", (1000, 1000), "white").save(source)
-        original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-        for smart in (False, True):
-            name = "smart" if smart else "export"
+        jpeg = root / "blank.jpg"
+        png = root / "original.png"
+        mislabeled = root / "1.png"
+        Image.new("RGB", (1000, 1000), "white").save(jpeg)
+        Image.new("RGBA", (32, 32), (50, 80, 120, 128)).save(png)
+        shutil.copyfile(jpeg, mislabeled)
+        for name, source, smart, expected_suffix, expected_format in (
+            ("export", jpeg, False, ".jpg", "JPEG"),
+            ("smart", jpeg, True, None, None),
+            ("png", png, False, ".png", "PNG"),
+            ("jpeg_with_png_suffix", mislabeled, False, ".jpg", "JPEG"),
+        ):
+            original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
             report = root / f"{name}.txt"
             output = root / name
             environment = os.environ.copy()
@@ -59,8 +67,13 @@ def verify(exe: Path, workdir: Path) -> None:
             if smart:
                 if result.get("detected") != "False" or exported != "None":
                     raise RuntimeError("Blank image was incorrectly accepted")
-            elif exported == "None" or not Path(exported).is_file():
-                raise RuntimeError("Verified tagged copy is missing")
+            else:
+                exported_path = Path(exported)
+                if not exported_path.is_file() or exported_path.suffix != expected_suffix:
+                    raise RuntimeError(f"Verified tagged copy is missing or has the wrong suffix: {result}")
+                with Image.open(source) as original, Image.open(exported_path) as tagged:
+                    if tagged.format != expected_format or original.tobytes() != tagged.tobytes():
+                        raise RuntimeError("Export changed the actual image format or pixel content")
             print(f"Packaged {name} smoke test passed", flush=True)
 
 

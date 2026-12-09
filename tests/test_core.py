@@ -1,9 +1,12 @@
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
-from core import ExifToolService, TAG_VALUE, TagResult, collect_media, copy_without_overwrite, export_tagged_copy, remove_source_after_verified_export, rename_tagged_file
+from PIL import Image
+
+from core import ExifToolService, TAG_VALUE, TagResult, collect_media, copy_without_overwrite, export_tagged_copies_batch, export_tagged_copy, remove_source_after_verified_export, rename_tagged_file
 
 
 class CollectMediaTests(unittest.TestCase):
@@ -33,6 +36,50 @@ class CollectMediaTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"existing")
             self.assertEqual(exported.name, "photo_AI (1).jpg")
             self.assertEqual(exported.read_bytes(), b"original")
+
+    def test_image_copy_uses_actual_format_without_recoding(self):
+        with BytesIO() as png_io, BytesIO() as jpeg_io:
+            Image.new("RGBA", (8, 8), (20, 128, 230, 80)).save(png_io, format="PNG")
+            Image.new("RGB", (8, 8), (20, 128, 230)).save(jpeg_io, format="JPEG")
+            png, jpeg = png_io.getvalue(), jpeg_io.getvalue()
+        cases = (
+            ("1.png", jpeg, "1_AI.jpg"),
+            ("2.jpeg", png, "2_AI.png"),
+            ("3.PNG", png, "3_AI.PNG"),
+            ("4.jpeg", jpeg, "4_AI.jpeg"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, data, expected in cases:
+                with self.subTest(name=name):
+                    source = root / name
+                    source.write_bytes(data)
+                    exported = copy_without_overwrite(source, root)
+                    self.assertEqual(exported.name, expected)
+                    self.assertEqual(exported.read_bytes(), data)
+                    self.assertEqual(source.read_bytes(), data)
+                    with Image.open(exported) as opened:
+                        self.assertEqual(opened.format, "PNG" if data == png else "JPEG")
+
+    def test_source_read_failure_does_not_delete_existing_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "locked.png"
+            source.write_bytes(b"original")
+            existing = root / "locked_AI.png"
+            existing.write_bytes(b"previous export")
+            original_open = Path.open
+
+            def open_path(path, *args, **kwargs):
+                if path == source:
+                    raise PermissionError("sharing violation")
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", open_path), patch("core.time.sleep"):
+                with self.assertRaises(PermissionError):
+                    copy_without_overwrite(source, root)
+            self.assertEqual(existing.read_bytes(), b"previous export")
+            self.assertEqual(source.read_bytes(), b"original")
 
     def test_source_is_removed_only_after_verified_export_exists(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -107,6 +154,44 @@ class CollectMediaTests(unittest.TestCase):
 
 
 class ServiceTests(unittest.TestCase):
+    def test_mismatched_image_is_exported_and_original_is_kept(self):
+        service = ExifToolService(Path("exiftool.exe"))
+        jpeg = b"\xff\xd8\xff\xe0sample"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "1.png"
+            source.write_bytes(jpeg)
+            existing = root / "1_AI.jpg"
+            existing.write_bytes(b"existing")
+            expected = root / "1_AI (1).jpg"
+            with patch.object(service, "_read_subject", return_value=(True, [], "")), patch.object(
+                service, "ensure_subject", return_value=TagResult(expected, True, "标签已验证")
+            ) as write:
+                exported, result = export_tagged_copy(service, source, root)
+                write.assert_called_once_with(expected, keep_backup=False)
+            with patch("core.send_to_recycle_bin") as recycle:
+                result = remove_source_after_verified_export(source, exported, result)
+                recycle.assert_not_called()
+            self.assertTrue(result.success)
+            self.assertIn("原图已保留", result.message)
+            self.assertEqual(exported, expected)
+            self.assertEqual(existing.read_bytes(), b"existing")
+            self.assertEqual(source.read_bytes(), jpeg)
+
+    def test_batch_uses_actual_image_format_when_writing_tags(self):
+        service = ExifToolService(Path("exiftool.exe"))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "1.png"
+            source.write_bytes(b"\xff\xd8\xff\xe0sample")
+            expected = root / "1_AI.jpg"
+            with patch.object(service, "read_subjects", return_value={str(source).casefold(): (True, [], "")}), patch.object(
+                service, "ensure_subject_batch",
+                return_value={str(expected).casefold(): TagResult(expected, True, "标签已验证")},
+            ) as write:
+                self.assertEqual(export_tagged_copies_batch(service, [source])[0][1], expected)
+                write.assert_called_once_with([expected], keep_backup=False)
+
     def test_individual_tagging_retries_transient_lock(self):
         service = ExifToolService(Path("exiftool.exe"))
         locked = TagResult(Path("demo.jpg"), False, "file is being used by another process")
@@ -219,7 +304,7 @@ class ServiceTests(unittest.TestCase):
     def test_streams_utf8_arguments_without_temp_argfile(self, run):
         run.return_value = type("Result", (), {"returncode": 0, "stdout": "[]", "stderr": ""})()
 
-        chinese_path = Path(r"C:\Users\CBT-美工\Desktop\导出目录\商品图.jpg")
+        chinese_path = Path(r"C:\Users\示例用户\Desktop\导出目录\商品图.jpg")
         ExifToolService(Path("exiftool.exe"))._read_subject(chinese_path)
 
         command = run.call_args.args[0]

@@ -76,6 +76,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $isDraft = gh release view "$env:GITHUB_REF_NAME" --json isDraft --jq '.isDraft'
+          if ($LASTEXITCODE -ne 0) { throw "Unable to inspect the tagged release." }
+          if ($isDraft -ne 'true') {
+            Write-Host "The release is already published; its verified assets will not be replaced."
+            exit 0
+          }
           $source = 'dist_installer\AI媒体标签工具安装程序.exe'
           $installer = 'dist_installer\AI-Media-Tagger-Setup.exe'
           Copy-Item -LiteralPath $source -Destination $installer -Force

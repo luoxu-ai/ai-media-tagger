@@ -30,6 +30,7 @@ from update_manager import (
 def test_version_comparison_handles_v_prefix_and_missing_patch():
     assert version_tuple("v1.2.3") == (1, 2, 3)
     assert is_newer_version("v1.2.0", "1.1.9")
+    assert is_newer_version("v1.2.10", "v1.2.9")
     assert not is_newer_version("1.2", "1.2.0")
     assert not is_newer_version("invalid", "1.2.0")
 

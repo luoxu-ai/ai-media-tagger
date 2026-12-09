@@ -14,8 +14,8 @@ The SignPath Foundation application submitted on 2026-07-30 was not approved bec
 
 ## Team roles
 
-- Committer and reviewer: [Xu Luo](https://github.com/luoxu-ai)
-- Signing approver: [Xu Luo](https://github.com/luoxu-ai)
+- Committer and reviewer: [luoxu-ai](https://github.com/luoxu-ai)
+- Signing approver: [luoxu-ai](https://github.com/luoxu-ai)
 
 The sole maintainer reviews dependency, build-script and release changes before approving a signing request. If additional maintainers join, no author may approve their own security-sensitive build changes without another maintainer's review.
 

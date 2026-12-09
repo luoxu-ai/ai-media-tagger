@@ -465,7 +465,7 @@ class QtBehaviorTests(unittest.TestCase):
             window.close()
 
     def test_file_row_reserves_two_lines_at_scaled_font_height(self):
-        source = Path("C:/samples/很长的中文目录/CBT1628_02_卖点图_主要配件，简便还原.jpg")
+        source = Path("C:/samples/很长的中文目录/DEMO001_02_卖点图_主要配件，简便还原.jpg")
         window = MainWindow()
         try:
             window.files = [source]
@@ -966,15 +966,15 @@ class QtBehaviorTests(unittest.TestCase):
             ):
                 self.assertEqual(qt_app.runtime_environment_issues(), [])
 
-    def test_about_dialog_includes_company_and_model_details(self):
+    def test_about_dialog_includes_github_developer_and_model_details(self):
         dialog = AboutDialog()
         try:
             text = "\n".join(label.text() for label in dialog.findChildren(qt_app.QLabel))
-            self.assertIn("开发者：Xu Luo", text)
+            self.assertIn("开发者：luoxu-ai", text)
             self.assertIn(f"模型版本：{qt_app.MODEL_VERSION}", text)
             self.assertIn(f"模型发布日期：{qt_app.MODEL_RELEASE_DATE}", text)
             self.assertIn(f"运行方式：{qt_app.MODEL_RUNTIME}", text)
-            self.assertIn("公司：深圳市艾润特贸易有限公司", text)
+            self.assertNotIn("公司：", text)
         finally:
             dialog.close()
 

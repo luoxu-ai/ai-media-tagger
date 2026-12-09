@@ -15,9 +15,12 @@ from typing import Iterable
 
 
 APP_NAME = "AI 媒体标签工具"
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.2.10"
 TAG_VALUE = "contains-synthetic-performer"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".mp4"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+JPEG_SIGNATURE = b"\xff\xd8\xff"
 FILE_RETRY_DELAYS = (0.5, 1.0, 2.0)
 
 
@@ -73,43 +76,53 @@ def collect_media(paths: Iterable[str | Path]) -> list[Path]:
     return sorted(result.values(), key=lambda p: str(p).casefold())
 
 
+def _image_export_suffix(suffix: str, header: bytes) -> str:
+    declared = suffix.casefold()
+    if declared == ".png" and header.startswith(JPEG_SIGNATURE):
+        return ".jpg"
+    if declared in {".jpg", ".jpeg"} and header.startswith(PNG_SIGNATURE):
+        return ".png"
+    return suffix
+
+
 def copy_without_overwrite(source: Path, destination_dir: Path) -> Path:
     """Copy a media file to destination_dir without replacing any file."""
     destination_dir.mkdir(parents=True, exist_ok=True)
-    candidate = destination_dir / f"{source.stem}_AI{source.suffix}"
-    index = 1
-    while True:
-        reserved_by_other_file = False
-        copied = False
-        for attempt in range(len(FILE_RETRY_DELAYS) + 1):
-            try:
+    for attempt in range(len(FILE_RETRY_DELAYS) + 1):
+        owned_target: Path | None = None
+        try:
+            with source.open("rb") as source_stream:
+                suffix = source.suffix
+                if suffix.casefold() in IMAGE_EXTENSIONS:
+                    suffix = _image_export_suffix(suffix, source_stream.read(len(PNG_SIGNATURE)))
+                    source_stream.seek(0)
                 # ``xb`` reserves the name atomically. A plain exists()+copy2()
                 # sequence can overwrite a file created by another process in
                 # the tiny gap between those two operations.
-                with source.open("rb") as source_stream, candidate.open("xb") as target_stream:
+                index = 0
+                while True:
+                    marker = f"_AI ({index})" if index else "_AI"
+                    candidate = destination_dir / f"{source.stem}{marker}{suffix}"
+                    try:
+                        target_stream = candidate.open("xb")
+                    except FileExistsError:
+                        index += 1
+                        continue
+                    owned_target = candidate
+                    break
+                with target_stream:
                     shutil.copyfileobj(source_stream, target_stream, length=1024 * 1024)
-                shutil.copystat(source, candidate)
-                copied = True
-                break
-            except FileExistsError:
-                reserved_by_other_file = True
-                break
-            except OSError as exc:
-                candidate.unlink(missing_ok=True)
-                if attempt < len(FILE_RETRY_DELAYS) and _is_transient_file_error(exc):
-                    time.sleep(FILE_RETRY_DELAYS[attempt])
-                    continue
+            shutil.copystat(source, candidate)
+            # A copied read-only attribute must not block metadata updates.
+            candidate.chmod(candidate.stat().st_mode | stat.S_IWRITE)
+            return candidate
+        except OSError as exc:
+            if owned_target is not None:
+                owned_target.unlink(missing_ok=True)
+            if attempt >= len(FILE_RETRY_DELAYS) or not _is_transient_file_error(exc):
                 raise
-        if reserved_by_other_file:
-            candidate = destination_dir / f"{source.stem}_AI ({index}){source.suffix}"
-            index += 1
-            continue
-        if copied:
-            break
-    # copy2 may preserve a Windows read-only attribute. The source remains
-    # untouched, but the exported copy must be writable for metadata updates.
-    candidate.chmod(candidate.stat().st_mode | stat.S_IWRITE)
-    return candidate
+            time.sleep(FILE_RETRY_DELAYS[attempt])
+    raise AssertionError("unreachable")
 
 
 @dataclass
@@ -602,6 +615,15 @@ def remove_source_after_verified_export(
             return TagResult(exported, False, "标签副本验证成功，但导出文件不存在；原图已保留")
         if source.resolve() == exported.resolve():
             return TagResult(exported, False, "导出文件与原图路径相同；为避免误删，原图已保留")
+        if (
+            source.suffix.casefold() in IMAGE_EXTENSIONS
+            and exported.suffix.casefold() in IMAGE_EXTENSIONS
+            and source.suffix.casefold() != exported.suffix.casefold()
+        ):
+            return TagResult(
+                exported, True,
+                f"{result.message}；按实际格式导出为 {exported.suffix}，未转码，原图已保留",
+            )
         recycle_error: OSError | None = None
         for attempt in range(len(FILE_RETRY_DELAYS) + 1):
             try:
