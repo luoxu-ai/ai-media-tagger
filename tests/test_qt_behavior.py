@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QAbstractItemView, QWidget
@@ -45,6 +46,87 @@ class QtBehaviorTests(unittest.TestCase):
             QTest.qWait(20)
             QApplication.processEvents()
         self.assertFalse(window.importing, "background import did not finish")
+
+    @staticmethod
+    def _file_drag(local=True):
+        mime = QMimeData()
+        url = QUrl.fromLocalFile(str(Path.cwd() / "demo.png")) if local else QUrl("https://example.com/demo.png")
+        mime.setUrls([url])
+        return mime
+
+    def test_drag_feedback_highlights_empty_state_and_resets_on_leave(self):
+        with patch("qt_app.persistent_session_path", return_value=None):
+            window = MainWindow()
+            try:
+                idle_title = window.drop_title.text()
+                mime = self._file_drag()
+                actions = Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+                enter = QDragEnterEvent(QPoint(30, 30), actions, mime,
+                                        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)
+                QApplication.sendEvent(window, enter)
+                self.assertTrue(enter.isAccepted())
+                self.assertEqual(enter.dropAction(), Qt.DropAction.CopyAction)
+                self.assertTrue(window.drop_zone.property("dropActive"))
+                self.assertEqual(window.drop_title.text(), "松开鼠标，添加文件")
+                move = QDragMoveEvent(QPoint(50, 50), actions, mime,
+                                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                QApplication.sendEvent(window, move)
+                self.assertTrue(move.isAccepted())
+                QApplication.sendEvent(window, QDragLeaveEvent())
+                self.assertFalse(window.drop_zone.property("dropActive"))
+                self.assertEqual(window.drop_title.text(), idle_title)
+            finally:
+                window.close()
+
+    def test_drop_hands_off_to_import_feedback_and_reports_empty_result(self):
+        with patch("qt_app.persistent_session_path", return_value=None):
+            window = MainWindow()
+            mime = self._file_drag()
+            actions = Qt.DropAction.CopyAction
+            try:
+                QApplication.sendEvent(window, QDragEnterEvent(
+                    QPoint(30, 30), actions, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+                ))
+                drop = QDropEvent(QPointF(30, 30), actions, mime,
+                                  Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                with patch("qt_app.threading.Thread.start") as start:
+                    QApplication.sendEvent(window, drop)
+                    start.assert_called_once()
+                self.assertTrue(drop.isAccepted())
+                self.assertFalse(window.drop_zone.property("dropActive"))
+                self.assertEqual(window.drop_title.text(), "正在导入文件…")
+                self.assertTrue(window.importing)
+                window.events.put(("import_done", [], set(), set(), 0, 0))
+                window._drain_events()
+                self.assertFalse(window.importing)
+                self.assertEqual(window.drop_title.text(), "将文件或文件夹拖到此处")
+                self.assertIn("未添加新文件", window.status.text())
+            finally:
+                window.importing = False
+                window.close()
+
+    def test_drag_over_populated_list_and_ignore_nonlocal_or_busy_drag(self):
+        with patch("qt_app.persistent_session_path", return_value=None):
+            window = MainWindow()
+            try:
+                window.files = [Path("demo.jpg")]
+                window.refresh()
+                for local, busy, accepted in ((True, False, True), (False, False, False), (True, True, False)):
+                    with self.subTest(local=local, busy=busy):
+                        window.running = busy
+                        mime = self._file_drag(local)
+                        event = QDragEnterEvent(
+                            QPoint(45, 45), Qt.DropAction.CopyAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                        )
+                        window.dragEnterEvent(event)
+                        self.assertEqual(event.isAccepted(), accepted)
+                        self.assertEqual(not window.drop_hint.isHidden(), accepted)
+                window.dragLeaveEvent(QDragLeaveEvent())
+                self.assertTrue(window.drop_hint.isHidden())
+            finally:
+                window.running = False
+                window.close()
 
     def test_single_instance_name_is_stable_ascii(self):
         first = single_instance_server_name()

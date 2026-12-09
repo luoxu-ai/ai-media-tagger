@@ -15,7 +15,7 @@ from typing import Iterable
 
 
 APP_NAME = "AI 媒体标签工具"
-APP_VERSION = "1.2.10"
+APP_VERSION = "1.2.11"
 TAG_VALUE = "contains-synthetic-performer"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".mp4"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}

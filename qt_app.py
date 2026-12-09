@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal, QSize, QUrl, QRect, QPoint, QSettings, QEvent, QObject, QLibraryInfo, QTranslator
-from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QMouseEvent, QKeyEvent, QIcon, QPainter, QPixmap, QPolygon, QKeySequence, QShortcut, QPalette
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QMouseEvent, QKeyEvent, QIcon, QPainter, QPixmap, QPolygon, QKeySequence, QShortcut, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
@@ -658,6 +658,7 @@ QLabel#dropTitle {
     font-size: 17px;
     font-weight: 700;
 }
+QLabel#dropHint { color: #075fca; font-weight: 700; }
 
 QLabel#emptyTitle {
     color: #44536a;
@@ -688,6 +689,11 @@ QFrame#dropZone:hover {
     background-color: #edf5ff;
     border-color: #1677ff;
 }
+QFrame#dropZone[dropActive="true"], QFrame#dropZone[dropActive="true"]:hover {
+    background-color: #e1efff;
+    border-color: #1677ff;
+    border-style: solid;
+}
 
 QLabel#tag {
     background-color: #edf5ff;
@@ -709,6 +715,7 @@ QWidget#fileHeader {
     border-top-left-radius: 13px;
     border-top-right-radius: 13px;
 }
+QWidget#fileHeader[dropActive="true"] { background-color: #e1efff; border-bottom-color: #1677ff; }
 
 QWidget#listHost, QWidget#emptyState {
     background-color: #ffffff;
@@ -847,11 +854,17 @@ QFrame#dropZone {
     border-color: #52627a;
 }
 QFrame#dropZone:hover { background-color: #172a43; border-color: #4b9cff; }
+QFrame#dropZone[dropActive="true"], QFrame#dropZone[dropActive="true"]:hover {
+    background-color: #1d3859;
+    border-color: #72b4ff;
+}
+QLabel#dropHint { color: #92c7ff; }
 QLabel#tag { background-color: #17345a; color: #71b1ff; }
 QWidget#fileHeader {
     background-color: #202c3c;
     border-bottom-color: #304055;
 }
+QWidget#fileHeader[dropActive="true"] { background-color: #1d3859; border-bottom-color: #72b4ff; }
 QWidget#listHost, QWidget#emptyState, QListWidget#fileList {
     background-color: #182231;
 }
@@ -1478,6 +1491,7 @@ class MainWindow(QMainWindow):
         self.events: queue.Queue[tuple] = queue.Queue()
         self.running = False
         self.importing = False
+        self._drag_hover = False
         self.cancel_requested = threading.Event()
         self._detector: PersonDetector | None = None
         self._detector_lock = threading.Lock()
@@ -1740,8 +1754,13 @@ class MainWindow(QMainWindow):
         files_panel = QFrame(); files_panel.setObjectName("filesPanel")
         files_layout = QVBoxLayout(files_panel); files_layout.setContentsMargins(0, 0, 0, 0); files_layout.setSpacing(0)
         file_header = QWidget(); file_header.setObjectName("fileHeader")
+        self.file_header = file_header
         file_header_layout = QHBoxLayout(file_header); file_header_layout.setContentsMargins(14, 10, 14, 10)
         self.count = QLabel("已选择：0 / 0 个文件"); self.count.setObjectName("count"); file_header_layout.addWidget(self.count)
+        self.drop_hint = QLabel("松开鼠标，添加文件")
+        self.drop_hint.setObjectName("dropHint")
+        self.drop_hint.hide()
+        file_header_layout.addWidget(self.drop_hint)
         file_header_layout.addStretch()
         self.select_all_button = QPushButton("全选"); self.select_all_button.setObjectName("smallAction"); self.select_all_button.clicked.connect(self.check_all)
         self.select_none_button = QPushButton("取消全选"); self.select_none_button.setObjectName("smallAction"); self.select_none_button.clicked.connect(self.uncheck_all)
@@ -1760,10 +1779,13 @@ class MainWindow(QMainWindow):
         # The add-file controls are the list's empty state. As soon as files
         # are added, this view is replaced in-place by the actual file list.
         empty = QFrame(); empty.setObjectName("dropZone")
+        self.drop_zone = empty
         empty_layout = QVBoxLayout(empty); empty_layout.setContentsMargins(20, 28, 20, 28); empty_layout.setSpacing(7); empty_layout.setAlignment(Qt.AlignCenter)
         empty_title = QLabel("将文件或文件夹拖到此处"); empty_title.setObjectName("dropTitle"); empty_title.setAlignment(Qt.AlignCenter)
         empty_subtitle = QLabel("支持递归扫描；自动忽略其他格式，已有标签文件保持未勾选")
         empty_subtitle.setObjectName("muted"); empty_subtitle.setAlignment(Qt.AlignCenter)
+        self.drop_title = empty_title
+        self.drop_subtitle = empty_subtitle
         empty_layout.addWidget(empty_title); empty_layout.addWidget(empty_subtitle); empty_layout.addSpacing(8)
         add_buttons = QHBoxLayout(); add_buttons.addStretch()
         self.choose_file_button = QPushButton("选择文件")
@@ -1857,14 +1879,65 @@ class MainWindow(QMainWindow):
             self.actionbar.addWidget(self.start_button, 0, 5)
             self.actionbar.addWidget(self.smart_button, 0, 6)
 
+    def _sync_drop_prompt(self) -> None:
+        if self.importing:
+            title, subtitle = "正在导入文件…", "正在扫描文件并检查已有标签，请稍候"
+        elif self._drag_hover:
+            title, subtitle = "松开鼠标，添加文件", "支持 JPG、JPEG、PNG、MP4 和文件夹"
+        else:
+            title = "将文件或文件夹拖到此处"
+            subtitle = "支持递归扫描；自动忽略其他格式，已有标签文件保持未勾选"
+        self.drop_title.setText(title)
+        self.drop_subtitle.setText(subtitle)
+        self.drop_hint.setVisible(self._drag_hover and bool(self.files))
+
+    def _set_drag_hover(self, active: bool) -> None:
+        if self._drag_hover == active:
+            return
+        self._drag_hover = active
+        for widget in (self.drop_zone, self.file_header):
+            widget.setProperty("dropActive", active)
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+            widget.update()
+        self._sync_drop_prompt()
+
+    def _can_drop_files(self, event: QDropEvent) -> bool:
+        return (
+            not self.running and not self.importing
+            and bool(event.possibleActions() & Qt.DropAction.CopyAction)
+            and any(url.isLocalFile() for url in event.mimeData().urls())
+        )
+
+    def _update_drag_feedback(self, event: QDropEvent) -> None:
+        can_drop = self._can_drop_files(event)
+        self._set_drag_hover(can_drop)
+        if can_drop:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
     def dragEnterEvent(self, event: QDragEnterEvent):
-        if not self.running and not self.importing and event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        self._update_drag_feedback(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent):
+        self._update_drag_feedback(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent):
+        self._set_drag_hover(False)
+        event.accept()
 
     def dropEvent(self, event: QDropEvent):
-        if not self.running and not self.importing:
-            self.add_paths([url.toLocalFile() for url in event.mimeData().urls()])
-            event.acceptProposedAction()
+        self._set_drag_hover(False)
+        if not self._can_drop_files(event):
+            event.ignore()
+            return
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        self.add_paths(paths)
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
 
     def closeEvent(self, event: QCloseEvent):
         if self._update_download_in_progress:
@@ -2421,6 +2494,9 @@ class MainWindow(QMainWindow):
 
     def _update_action_states(self):
         enabled = not self.running and not self.importing
+        if not enabled:
+            self._set_drag_hover(False)
+        self._sync_drop_prompt()
         self.choose_file_button.setEnabled(enabled)
         self.choose_folder_button.setEnabled(enabled)
         # Keep list/export controls interactive while idle so their hover
@@ -3107,8 +3183,10 @@ class MainWindow(QMainWindow):
                             f"已添加 {len(new_files)} 个文件；{tagged_count} 个已有标签文件保持未勾选，"
                             f"其中 {renamed_tagged} 个已补充 _AI 文件名"
                         )
-                    else:
+                    elif new_files:
                         self.status.setText(f"已添加 {len(new_files)} 个新文件")
+                    else:
+                        self.status.setText("未添加新文件：文件已在列表中，或格式不受支持。")
                     self._update_action_states()
                 elif event[0] == "import_error":
                     self.importing = False
