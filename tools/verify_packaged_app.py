@@ -35,7 +35,7 @@ def verify(exe: Path, workdir: Path) -> None:
             ("export", jpeg, False, ".jpg", "JPEG"),
             ("smart", jpeg, True, None, None),
             ("png", png, False, ".png", "PNG"),
-            ("jpeg_with_png_suffix", mislabeled, False, ".jpg", "JPEG"),
+            ("jpeg_with_png_suffix", mislabeled, False, ".png", "JPEG"),
         ):
             original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
             report = root / f"{name}.txt"

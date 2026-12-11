@@ -8,14 +8,15 @@ import stat
 import sys
 import re
 import ctypes
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 APP_NAME = "AI 媒体标签工具"
-APP_VERSION = "1.2.11"
+APP_VERSION = "1.2.12"
 TAG_VALUE = "contains-synthetic-performer"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".mp4"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
@@ -76,7 +77,7 @@ def collect_media(paths: Iterable[str | Path]) -> list[Path]:
     return sorted(result.values(), key=lambda p: str(p).casefold())
 
 
-def _image_export_suffix(suffix: str, header: bytes) -> str:
+def _image_metadata_suffix(suffix: str, header: bytes) -> str:
     declared = suffix.casefold()
     if declared == ".png" and header.startswith(JPEG_SIGNATURE):
         return ".jpg"
@@ -92,17 +93,13 @@ def copy_without_overwrite(source: Path, destination_dir: Path) -> Path:
         owned_target: Path | None = None
         try:
             with source.open("rb") as source_stream:
-                suffix = source.suffix
-                if suffix.casefold() in IMAGE_EXTENSIONS:
-                    suffix = _image_export_suffix(suffix, source_stream.read(len(PNG_SIGNATURE)))
-                    source_stream.seek(0)
                 # ``xb`` reserves the name atomically. A plain exists()+copy2()
                 # sequence can overwrite a file created by another process in
                 # the tiny gap between those two operations.
                 index = 0
                 while True:
                     marker = f"_AI ({index})" if index else "_AI"
-                    candidate = destination_dir / f"{source.stem}{marker}{suffix}"
+                    candidate = destination_dir / f"{source.stem}{marker}{source.suffix}"
                     try:
                         target_stream = candidate.open("xb")
                     except FileExistsError:
@@ -130,6 +127,35 @@ class TagResult:
     path: Path
     success: bool
     message: str
+
+
+def _retry_with_correct_image_suffix(
+    path: Path, failed: TagResult, write: Callable[[Path], TagResult]
+) -> TagResult:
+    """Edit a private copy with the real suffix, then retain the requested filename."""
+    if path.suffix.casefold() not in IMAGE_EXTENSIONS or path.is_symlink():
+        return failed
+    before = path.stat()
+    with path.open("rb") as stream:
+        actual_suffix = _image_metadata_suffix(path.suffix, stream.read(len(PNG_SIGNATURE)))
+    if actual_suffix == path.suffix:
+        return failed
+    with tempfile.TemporaryDirectory(prefix=".tagger-", dir=path.parent) as folder:
+        staged = Path(folder) / f"image{actual_suffix}"
+        shutil.copy2(path, staged)
+        result = write(staged)
+        if not result.success:
+            return TagResult(path, False, result.message)
+        # Do not replace a path that another program edited or replaced while
+        # the staged copy was being processed.
+        after = path.stat()
+        identity_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+        if path.is_symlink() or any(
+            getattr(before, field) != getattr(after, field) for field in identity_fields
+        ):
+            return TagResult(path, False, "处理期间文件发生变化，未覆盖该文件")
+        os.replace(staged, path)
+        return TagResult(path, True, f"{result.message}；保留原后缀 {path.suffix}，未转码")
 
 
 class ExifToolService:
@@ -308,7 +334,12 @@ class ExifToolService:
             written = self._run(args)
             if written.returncode != 0:
                 detail = (written.stderr or written.stdout).strip()
-                return TagResult(path, False, detail or "ExifTool 写入失败")
+                failed = TagResult(path, False, detail or "ExifTool 写入失败")
+                if not keep_backup:
+                    return _retry_with_correct_image_suffix(
+                        path, failed, lambda staged: self._ensure_subject_once(staged, False)
+                    )
+                return failed
             readable, values, detail = self._read_subject(path)
             if not readable:
                 return TagResult(path, False, f"已写入，但验证失败：{detail}")
@@ -377,8 +408,7 @@ class ExifToolService:
                     continue
                 time.sleep(0.2)
                 retried = self.ensure_subject(path, keep_backup=keep_backup)
-                if retried.success:
-                    results[key] = retried
+                results[key] = retried
             return results
         except subprocess.TimeoutExpired:
             return {
@@ -414,6 +444,11 @@ class ExifToolService:
                 if written.returncode != 0:
                     detail = (written.stderr or written.stdout).strip()
                     last_result = TagResult(path, False, detail or "ExifTool 移除标签失败")
+                    last_result = _retry_with_correct_image_suffix(
+                        path, last_result, self.remove_target_subject
+                    )
+                    if last_result.success:
+                        return last_result
                 else:
                     readable, subjects, categories, detail = self._read_tag_fields(path)
                     if not readable:
@@ -574,7 +609,7 @@ def export_tagged_copies_batch(
 
 
 def send_to_recycle_bin(path: Path) -> None:
-    """Move one file to the Windows recycle bin without showing shell UI."""
+    """Move one file to the Windows recycle bin without a progress dialog."""
     if os.name != "nt":
         raise OSError("当前系统不支持 Windows 回收站，原图已保留")
 
@@ -595,7 +630,9 @@ def send_to_recycle_bin(path: Path) -> None:
     operation = SHFILEOPSTRUCTW()
     operation.wFunc = 3  # FO_DELETE
     operation.pFrom = source_list
-    operation.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400  # ALLOWUNDO, NOCONFIRMATION, SILENT, NOERRORUI
+    # ALLOWUNDO | SILENT | NOERRORUI | NO_CONNECTED_ELEMENTS | WANTNUKEWARNING.
+    # Do not automatically confirm if the Shell cannot recycle the file.
+    operation.fFlags = 0x0040 | 0x0004 | 0x0400 | 0x2000 | 0x4000
     result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
     if not path.exists():
         return
@@ -607,7 +644,7 @@ def send_to_recycle_bin(path: Path) -> None:
 def remove_source_after_verified_export(
     source: Path, exported: Path | None, result: TagResult
 ) -> TagResult:
-    """Delete source only after a distinct, verified export exists."""
+    """Recycle the source only after a distinct, verified export exists."""
     if not result.success or exported is None:
         return result
     try:
@@ -615,20 +652,13 @@ def remove_source_after_verified_export(
             return TagResult(exported, False, "标签副本验证成功，但导出文件不存在；原图已保留")
         if source.resolve() == exported.resolve():
             return TagResult(exported, False, "导出文件与原图路径相同；为避免误删，原图已保留")
-        if (
-            source.suffix.casefold() in IMAGE_EXTENSIONS
-            and exported.suffix.casefold() in IMAGE_EXTENSIONS
-            and source.suffix.casefold() != exported.suffix.casefold()
-        ):
-            return TagResult(
-                exported, True,
-                f"{result.message}；按实际格式导出为 {exported.suffix}，未转码，原图已保留",
-            )
         recycle_error: OSError | None = None
         for attempt in range(len(FILE_RETRY_DELAYS) + 1):
             try:
                 send_to_recycle_bin(source)
-                removal_message = "原图已移至回收站"
+                if not source.exists():
+                    return TagResult(exported, True, f"{result.message}；原图已移至回收站")
+                recycle_error = OSError("移动到回收站后原图仍然存在")
                 break
             except OSError as exc:
                 recycle_error = exc
@@ -636,30 +666,10 @@ def remove_source_after_verified_export(
                     time.sleep(FILE_RETRY_DELAYS[attempt])
                     continue
                 break
-        else:  # pragma: no cover - loop always exits through break
-            recycle_error = OSError("移动到回收站失败")
-
-        if source.exists():
-            delete_error: OSError | None = None
-            for attempt in range(len(FILE_RETRY_DELAYS) + 1):
-                try:
-                    source.unlink()
-                    removal_message = "回收站不可用，原图已永久删除"
-                    break
-                except OSError as exc:
-                    delete_error = exc
-                    if attempt < len(FILE_RETRY_DELAYS) and _is_transient_file_error(exc):
-                        time.sleep(FILE_RETRY_DELAYS[attempt])
-                        continue
-                    break
-            if source.exists():
-                return TagResult(
-                    exported,
-                    False,
-                    f"{result.message}；标签副本已保留，但原图无法移除："
-                    f"回收站={recycle_error}；永久删除={delete_error}",
-                )
-        return TagResult(exported, True, f"{result.message}；{removal_message}")
+        return TagResult(
+            exported, False,
+            f"{result.message}；标签副本已保留，未完成替换：无法将原图移至回收站（{recycle_error}）",
+        )
     except OSError as exc:
         return TagResult(exported, False, f"{result.message}；标签副本已保留，但原图无法移除：{exc}")
 

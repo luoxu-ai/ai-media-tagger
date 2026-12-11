@@ -2711,7 +2711,7 @@ class MainWindow(QMainWindow):
             "支持格式：JPG、JPEG、PNG、MP4",
             "其他格式：自动忽略，不显示、不复制、不处理",
             "原图处理：副本写入并复核成功后将原图移至回收站，仅保留 _AI 文件",
-            "图片格式修正：JPEG/PNG 内容与后缀不一致时，副本使用实际格式的后缀，不转码，保留原图",
+            "文件后缀：保留原后缀；JPEG/PNG 内容与后缀不一致时按实际格式加标，不转码",
             "安全策略：复制、写入、复核或回收站操作任一步骤失败时保留原图",
             "覆盖策略：不覆盖任何已有文件；同名时自动添加编号",
             "验证方式：每个副本写入后重新读取 XMP dc:Subject 进行复核",
@@ -2912,6 +2912,7 @@ class MainWindow(QMainWindow):
     def _friendly_failure(detail: str) -> str:
         lower = detail.lower()
         mappings = (
+            (("无法将原图移至回收站",), "标签已验证，但原图未移入回收站，原图和已加标文件均已保留。"),
             (("file format error", "not a valid", "corrupt"), "媒体文件可能已损坏，或文件内容与扩展名不一致。"),
             (("permission denied", "access is denied", "read-only"), "无法写入导出副本，请检查目标文件夹权限。"),
             (("error opening", "no such file"), "无法读取文件，文件可能已移动、被占用或不可访问。"),
@@ -2929,7 +2930,7 @@ class MainWindow(QMainWindow):
             f"[{index:04d}/{total:04d}] {status}",
             f"  原文件：{source}",
             f"  导出文件：{exported if exported else '未生成（失败副本已清理）'}",
-            f"  原图状态：{('已永久删除，仅保留已验证的 _AI 文件' if '永久删除' in result.message else '已移至回收站，仅保留已验证的 _AI 文件') if not source.exists() else '已保留'}",
+            f"  原图状态：{'已保留' if source.exists() else '已不在原目录'}",
         ])
         if result.success:
             self.log_lines.extend([
@@ -2963,7 +2964,7 @@ class MainWindow(QMainWindow):
             f"  结果来源：{'持久化检测缓存' if detection.cached else '本次模型检测'}",
             f"  识别耗时：{detection.elapsed_seconds:.2f} 秒；检查次数：{detection.passes}",
             f"  导出文件：{exported if exported else '未生成'}",
-            f"  原图状态：{('已永久删除，仅保留已验证的 _AI 文件' if result is not None and '永久删除' in result.message else '已移至回收站，仅保留已验证的 _AI 文件') if not source.exists() else '已保留'}",
+            f"  原图状态：{'已保留' if source.exists() else '已不在原目录'}",
         ])
         if result is not None:
             self.log_lines.append(f"  标签结果：{result.message}")
@@ -2989,7 +2990,7 @@ class MainWindow(QMainWindow):
             "导出目录：各原文件所在目录",
             f"处理结论：{conclusion}",
             "",
-            "说明：图片后缀修正及失败项目保留原图，实际原图状态见处理明细。",
+            "说明：导出保留原后缀。未完成替换的原因和原图状态见处理明细。",
             "=" * 72,
         ])
         self._persist_log()
@@ -3336,14 +3337,15 @@ class MainWindow(QMainWindow):
                         f"总文件数：{total}", f"识别通过并导出：{exported_count}",
                         f"未检测到人物、未导出：{skipped_count}", f"处理失败：{failed_count}",
                         "导出目录：各原文件所在目录",
-                        "说明：图片后缀修正时保留原图，实际原图状态见处理明细。",
+                        "说明：导出保留原后缀。未完成替换的原因和原图状态见处理明细。",
                         "说明：MP4 不进行画面识别，按规则直接添加标签。",
                         "说明：未通过项目建议人工检查单独手脚等人体局部。", "=" * 72,
                     ])
                     self._persist_log()
                     QMessageBox.information(
                         self, APP_NAME,
-                        f"智能处理完成\n\n已导出：{exported_count}\n未检测到人物：{skipped_count}\n失败：{failed_count}\n\n导出目录：各原文件所在目录",
+                        f"智能处理完成\n\n已导出：{exported_count}\n未检测到人物：{skipped_count}\n失败：{failed_count}\n\n导出目录：各原文件所在目录"
+                        + ("\n\n未完成原因请查看处理日志。" if failed_count else ""),
                     )
                 elif event[0] == "smart_cancelled":
                     _, exported_count, skipped_count, failed_count, processed_count, total = event
