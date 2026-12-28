@@ -1845,6 +1845,9 @@ class MainWindow(QMainWindow):
         self.smart_button = QPushButton("智能识别并导出")
         self.smart_button.setObjectName("smartPrimary"); self.smart_button.setFixedSize(230, 46)
         self.smart_button.clicked.connect(self.start_smart)
+        export_hint = "加标并验证成功后，仅保留 _AI 文件，原文件直接删除，不进入回收站。"
+        self.start_button.setToolTip(export_hint)
+        self.smart_button.setToolTip(export_hint)
         self._actionbar_compact: bool | None = None
         self._layout_action_buttons(self.width() < 1100)
         action_layout.addLayout(self.actionbar)
@@ -2710,9 +2713,9 @@ class MainWindow(QMainWindow):
             f"处理模式：{'智能人物识别（图片识别；MP4直接标记）' if smart else '手动选择直接标记'}",
             "支持格式：JPG、JPEG、PNG、MP4",
             "其他格式：自动忽略，不显示、不复制、不处理",
-            "原图处理：副本写入并复核成功后将原图移至回收站，仅保留 _AI 文件",
+            "原文件处理：副本写入并复核成功后直接删除原文件，不进入回收站，仅保留 _AI 文件",
             "文件后缀：保留原后缀；JPEG/PNG 内容与后缀不一致时按实际格式加标，不转码",
-            "安全策略：复制、写入、复核或回收站操作任一步骤失败时保留原图",
+            "安全策略：复制、写入、复核失败或原文件发生变化时，不删除原文件",
             "覆盖策略：不覆盖任何已有文件；同名时自动添加编号",
             "验证方式：每个副本写入后重新读取 XMP dc:Subject 进行复核",
             "",
@@ -2836,14 +2839,16 @@ class MainWindow(QMainWindow):
             elif not detection.detected:
                 result = None
             else:
+                written_count += 1
                 try:
+                    source_before = source.lstat()
                     exported, result = export_tagged_copy(service, source, source.parent)
+                    emit_phase(f"正在处理原文件：{source.name}")
+                    result = remove_source_after_verified_export(
+                        source, exported, result, source_before=source_before
+                    )
                 except Exception as exc:
                     result = TagResult(source, False, f"导出异常：{exc}")
-                written_count += 1
-                emit_phase(f"正在复核标签：{source.name}")
-                if result.success and source.exists():
-                    result = remove_source_after_verified_export(source, exported, result)
                 finalized_count += 1
                 emit_phase(f"已完成原图处理：{source.name}")
 
@@ -2887,11 +2892,13 @@ class MainWindow(QMainWindow):
                 "file_status", source, "处理中", "processing", index, total,
             ))
             try:
+                source_before = source.lstat()
                 exported, result = export_tagged_copy(service, source, source.parent)
+                result = remove_source_after_verified_export(
+                    source, exported, result, source_before=source_before
+                )
             except Exception as exc:
                 exported, result = None, TagResult(source, False, f"导出失败：{exc}")
-            if result.success and source.exists():
-                result = remove_source_after_verified_export(source, exported, result)
             success += int(result.success)
             processed_count += 1
             value = min(999, round(1000 * processed_count / total)) if total else 0
@@ -2912,7 +2919,7 @@ class MainWindow(QMainWindow):
     def _friendly_failure(detail: str) -> str:
         lower = detail.lower()
         mappings = (
-            (("无法将原图移至回收站",), "标签已验证，但原图未移入回收站，原图和已加标文件均已保留。"),
+            (("未删除原文件",), "标签已验证，但未完成替换。请检查原文件和 _AI 文件的状态及权限。"),
             (("file format error", "not a valid", "corrupt"), "媒体文件可能已损坏，或文件内容与扩展名不一致。"),
             (("permission denied", "access is denied", "read-only"), "无法写入导出副本，请检查目标文件夹权限。"),
             (("error opening", "no such file"), "无法读取文件，文件可能已移动、被占用或不可访问。"),

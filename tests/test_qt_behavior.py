@@ -811,9 +811,7 @@ class QtBehaviorTests(unittest.TestCase):
 
             window = MainWindow()
             try:
-                with patch("qt_app.export_tagged_copy", side_effect=fake_export_one), patch(
-                    "core.send_to_recycle_bin", side_effect=lambda path: path.unlink()
-                ):
+                with patch("qt_app.export_tagged_copy", side_effect=fake_export_one):
                     with patch.object(window, "_get_detector", return_value=FakeDetector()):
                         window._smart_worker(Path("exiftool.exe"), [first, second])
                 self.assertEqual(destinations, [first.parent, second.parent])
@@ -836,9 +834,7 @@ class QtBehaviorTests(unittest.TestCase):
 
             window = MainWindow()
             try:
-                with patch("qt_app.export_tagged_copy", side_effect=fake_export_one), patch(
-                    "core.send_to_recycle_bin", side_effect=lambda path: path.unlink()
-                ):
+                with patch("qt_app.export_tagged_copy", side_effect=fake_export_one):
                     window._worker(Path("exiftool.exe"), [source])
                 self.assertFalse(source.exists())
                 self.assertTrue((Path(folder) / "中文原图_AI.jpg").exists())
@@ -859,9 +855,7 @@ class QtBehaviorTests(unittest.TestCase):
                 return exported, TagResult(exported, True, "标签已验证")
 
             try:
-                with patch("qt_app.export_tagged_copy", side_effect=fake_export_one), patch(
-                    "core.send_to_recycle_bin", side_effect=lambda path: path.unlink()
-                ):
+                with patch("qt_app.export_tagged_copy", side_effect=fake_export_one):
                     window._worker(Path("exiftool.exe"), paths)
                 events = []
                 while not window.events.empty():

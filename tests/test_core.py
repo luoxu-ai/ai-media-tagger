@@ -89,12 +89,11 @@ class CollectMediaTests(unittest.TestCase):
             exported = root / "原图_AI.jpg"
             source.write_bytes(b"source")
             exported.write_bytes(b"tagged-copy")
-            with patch("core.send_to_recycle_bin", side_effect=lambda path: path.unlink()) as recycle:
-                result = remove_source_after_verified_export(
-                    source, exported, TagResult(exported, True, "标签已验证")
-                )
+            result = remove_source_after_verified_export(
+                source, exported, TagResult(exported, True, "标签已验证"), source_before=source.lstat()
+            )
             self.assertTrue(result.success)
-            recycle.assert_called_once_with(source)
+            self.assertIn("直接删除", result.message)
             self.assertFalse(source.exists())
             self.assertEqual(exported.read_bytes(), b"tagged-copy")
 
@@ -105,33 +104,53 @@ class CollectMediaTests(unittest.TestCase):
             source.write_bytes(b"source")
             missing = root / "原图_AI.jpg"
             result = remove_source_after_verified_export(
-                source, missing, TagResult(missing, True, "标签已验证")
+                source, missing, TagResult(missing, True, "标签已验证"), source_before=source.lstat()
             )
             self.assertFalse(result.success)
             self.assertTrue(source.exists())
+            missing.write_bytes(b"unverified")
             failed = remove_source_after_verified_export(
-                source, None, TagResult(source, False, "写入失败")
+                source, missing, TagResult(missing, False, "验证失败"), source_before=source.lstat()
             )
             self.assertFalse(failed.success)
             self.assertTrue(source.exists())
 
-    def test_recycle_failure_preserves_source_and_reports_incomplete_replacement(self):
+    def test_skipped_changed_or_same_file_is_never_deleted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.jpg"
+            source.write_bytes(b"source")
+            before = source.lstat()
+            for output in (None, source):
+                remove_source_after_verified_export(
+                    source, output, TagResult(source, True, "已有标签"), source_before=before
+                )
+                self.assertEqual(source.read_bytes(), b"source")
+            exported = Path(folder) / "source_AI.jpg"
+            exported.write_bytes(b"verified")
+            source.write_bytes(b"new edit")
+            result = remove_source_after_verified_export(
+                source, exported, TagResult(exported, True, "标签已验证"), source_before=before
+            )
+            self.assertFalse(result.success)
+            self.assertEqual(source.read_bytes(), b"new edit")
+
+    def test_delete_failure_preserves_source_and_reports_incomplete_replacement(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "原图.jpg"
             exported = root / "原图_AI.jpg"
             source.write_bytes(b"source")
             exported.write_bytes(b"tagged-copy")
-            with patch("core.send_to_recycle_bin", side_effect=OSError("recycle unavailable")):
+            with patch.object(Path, "unlink", side_effect=OSError("delete unavailable")):
                 result = remove_source_after_verified_export(
-                    source, exported, TagResult(exported, True, "标签已验证")
+                    source, exported, TagResult(exported, True, "标签已验证"), source_before=source.lstat()
                 )
             self.assertFalse(result.success)
             self.assertIn("未完成替换", result.message)
             self.assertEqual(source.read_bytes(), b"source")
             self.assertTrue(exported.exists())
 
-    def test_recycle_bin_retries_short_lived_file_lock(self):
+    def test_delete_retries_short_lived_file_lock(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "被占用原图.jpg"
@@ -139,31 +158,46 @@ class CollectMediaTests(unittest.TestCase):
             source.write_bytes(b"source")
             exported.write_bytes(b"tagged-copy")
 
-            def succeed(path):
-                path.unlink()
-
+            unlink = Path.unlink
             lock = PermissionError("file is being used by another process")
             attempts = iter((lock, lock, None))
 
-            def recycle_attempt(path):
+            def delete_attempt(path):
                 error = next(attempts)
                 if error is not None:
                     raise error
-                succeed(path)
+                unlink(path)
 
-            with patch("core.send_to_recycle_bin", side_effect=recycle_attempt) as recycle, patch(
+            with patch.object(Path, "unlink", autospec=True, side_effect=delete_attempt) as delete, patch(
                 "core.time.sleep"
             ) as sleep:
                 result = remove_source_after_verified_export(
-                    source, exported, TagResult(exported, True, "标签已验证")
+                    source, exported, TagResult(exported, True, "标签已验证"), source_before=source.lstat()
                 )
             self.assertTrue(result.success)
-            self.assertEqual(recycle.call_count, 3)
+            self.assertEqual(delete.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
 
 
+    def test_delete_retry_stops_if_verified_copy_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.png"
+            exported = Path(folder) / "source_AI.png"
+            source.write_bytes(b"original")
+            exported.write_bytes(b"tagged")
+            with patch.object(Path, "unlink", side_effect=PermissionError()) as delete, patch(
+                "core.time.sleep", side_effect=lambda _: exported.write_bytes(b"changed")
+            ):
+                result = remove_source_after_verified_export(
+                    source, exported, TagResult(exported, True, "标签已验证"), source_before=source.lstat()
+                )
+            self.assertFalse(result.success)
+            self.assertEqual(delete.call_count, 1)
+            self.assertEqual(source.read_bytes(), b"original")
+
+
 class ServiceTests(unittest.TestCase):
-    def test_mismatched_image_keeps_suffix_and_recycles_source_after_verification(self):
+    def test_mismatched_image_keeps_suffix_and_deletes_source_after_verification(self):
         service = ExifToolService(Path("exiftool.exe"))
         jpeg = b"\xff\xd8\xff\xe0sample"
         with tempfile.TemporaryDirectory() as folder:
@@ -190,9 +224,9 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(write.call_count, 2)
             self.assertTrue(result.success)
             self.assertEqual(source.read_bytes(), jpeg)
-            with patch("core.send_to_recycle_bin", side_effect=Path.unlink) as recycle:
-                result = remove_source_after_verified_export(source, exported, result)
-                recycle.assert_called_once_with(source)
+            result = remove_source_after_verified_export(
+                source, exported, result, source_before=source.lstat()
+            )
             self.assertTrue(result.success)
             self.assertEqual(exported, expected)
             self.assertEqual(expected.read_bytes(), jpeg + b"tag")

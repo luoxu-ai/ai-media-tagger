@@ -7,7 +7,6 @@ import subprocess
 import stat
 import sys
 import re
-import ctypes
 import tempfile
 import time
 from dataclasses import dataclass
@@ -16,7 +15,7 @@ from typing import Callable, Iterable
 
 
 APP_NAME = "AI 媒体标签工具"
-APP_VERSION = "1.2.12"
+APP_VERSION = "1.2.13"
 TAG_VALUE = "contains-synthetic-performer"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".mp4"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
@@ -129,6 +128,12 @@ class TagResult:
     message: str
 
 
+def _same_revision(before: os.stat_result, after: os.stat_result) -> bool:
+    return os.path.samestat(before, after) and (
+        before.st_size, before.st_mtime_ns
+    ) == (after.st_size, after.st_mtime_ns)
+
+
 def _retry_with_correct_image_suffix(
     path: Path, failed: TagResult, write: Callable[[Path], TagResult]
 ) -> TagResult:
@@ -149,10 +154,7 @@ def _retry_with_correct_image_suffix(
         # Do not replace a path that another program edited or replaced while
         # the staged copy was being processed.
         after = path.stat()
-        identity_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
-        if path.is_symlink() or any(
-            getattr(before, field) != getattr(after, field) for field in identity_fields
-        ):
+        if path.is_symlink() or not _same_revision(before, after):
             return TagResult(path, False, "处理期间文件发生变化，未覆盖该文件")
         os.replace(staged, path)
         return TagResult(path, True, f"{result.message}；保留原后缀 {path.suffix}，未转码")
@@ -608,70 +610,40 @@ def export_tagged_copies_batch(
     return output
 
 
-def send_to_recycle_bin(path: Path) -> None:
-    """Move one file to the Windows recycle bin without a progress dialog."""
-    if os.name != "nt":
-        raise OSError("当前系统不支持 Windows 回收站，原图已保留")
-
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", ctypes.c_void_p),
-            ("wFunc", ctypes.c_uint),
-            ("pFrom", ctypes.c_wchar_p),
-            ("pTo", ctypes.c_wchar_p),
-            ("fFlags", ctypes.c_ushort),
-            ("fAnyOperationsAborted", ctypes.c_int),
-            ("hNameMappings", ctypes.c_void_p),
-            ("lpszProgressTitle", ctypes.c_wchar_p),
-        ]
-
-    # SHFileOperation requires a double-NUL-terminated list of paths.
-    source_list = f"{path.resolve()}\0\0"
-    operation = SHFILEOPSTRUCTW()
-    operation.wFunc = 3  # FO_DELETE
-    operation.pFrom = source_list
-    # ALLOWUNDO | SILENT | NOERRORUI | NO_CONNECTED_ELEMENTS | WANTNUKEWARNING.
-    # Do not automatically confirm if the Shell cannot recycle the file.
-    operation.fFlags = 0x0040 | 0x0004 | 0x0400 | 0x2000 | 0x4000
-    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
-    if not path.exists():
-        return
-    if result != 0 or operation.fAnyOperationsAborted:
-        raise OSError(f"移动到回收站失败（Windows 错误代码 {result}）")
-    raise OSError("移动到回收站后原图仍然存在")
-
-
 def remove_source_after_verified_export(
-    source: Path, exported: Path | None, result: TagResult
+    source: Path, exported: Path | None, result: TagResult, *, source_before: os.stat_result
 ) -> TagResult:
-    """Recycle the source only after a distinct, verified export exists."""
+    """Delete only the original revision after a distinct tagged copy was verified."""
     if not result.success or exported is None:
         return result
-    try:
-        if not exported.is_file():
-            return TagResult(exported, False, "标签副本验证成功，但导出文件不存在；原图已保留")
-        if source.resolve() == exported.resolve():
-            return TagResult(exported, False, "导出文件与原图路径相同；为避免误删，原图已保留")
-        recycle_error: OSError | None = None
-        for attempt in range(len(FILE_RETRY_DELAYS) + 1):
-            try:
-                send_to_recycle_bin(source)
-                if not source.exists():
-                    return TagResult(exported, True, f"{result.message}；原图已移至回收站")
-                recycle_error = OSError("移动到回收站后原图仍然存在")
-                break
-            except OSError as exc:
-                recycle_error = exc
-                if attempt < len(FILE_RETRY_DELAYS) and _is_transient_file_error(exc):
-                    time.sleep(FILE_RETRY_DELAYS[attempt])
-                    continue
-                break
-        return TagResult(
-            exported, False,
-            f"{result.message}；标签副本已保留，未完成替换：无法将原图移至回收站（{recycle_error}）",
-        )
-    except OSError as exc:
-        return TagResult(exported, False, f"{result.message}；标签副本已保留，但原图无法移除：{exc}")
+    if result.path != exported or exported.parent != source.parent:
+        return TagResult(exported, False, "验证路径与预期不符；原文件已保留")
+
+    verified = None
+    for attempt in range(len(FILE_RETRY_DELAYS) + 1):
+        try:
+            # Recheck both files after any lock wait. Never delete a new edit
+            # or rely on a copy that disappeared or changed while waiting.
+            current = source.lstat()
+            output = exported.lstat()
+            if not stat.S_ISREG(current.st_mode) or not _same_revision(source_before, current):
+                return TagResult(exported, False, "原文件在处理期间发生变化；未删除原文件")
+            if (
+                not stat.S_ISREG(output.st_mode)
+                or not output.st_size
+                or os.path.samestat(current, output)
+                or (verified is not None and not _same_revision(verified, output))
+            ):
+                return TagResult(exported, False, "无法确认独立且有效的标签副本；原文件已保留")
+            verified = output
+            source.unlink()
+            return TagResult(exported, True, f"{result.message}；原文件已直接删除")
+        except OSError as exc:
+            if attempt < len(FILE_RETRY_DELAYS) and _is_transient_file_error(exc):
+                time.sleep(FILE_RETRY_DELAYS[attempt])
+                continue
+            return TagResult(exported, False, f"{result.message}；未完成替换：未删除原文件（{exc}）")
+    raise AssertionError("unreachable")
 
 
 def has_ai_filename(path: Path) -> bool:
